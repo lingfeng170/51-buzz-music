@@ -1,0 +1,236 @@
+C51 COMPILER V9.60.7.0   MAIN                                                              12/26/2026 13:36:36 PAGE 1   
+
+
+C51 COMPILER V9.60.7.0, COMPILATION OF MODULE MAIN
+OBJECT MODULE PLACED IN .\Objects\main.obj
+COMPILER INVOKED BY: C:\Keil_v5\C51\BIN\C51.EXE main.c OPTIMIZE(8,SPEED) BROWSE DEBUG OBJECTEXTEND PRINT(.\Listings\main
+                    -.lst) TABS(2) OBJECT(.\Objects\main.obj)
+
+line level    source
+
+   1          /* 神的随波逐流 | 全曲单声部，134 BPM，约 3 分 56 秒循环
+   2           * QX-MINI51 V3.0，89C52，11.0592 MHz，12T。
+   3           * JP2 的 5-6 脚（FM-EN 与 P36）短接，P3.6 经 Q1 驱动 LS1。
+   4           * 低电平发声，高电平静音。P3.6 复用 /WR，播放时不访问片外数据存储器。
+   5           * S1 默认低音短脉冲，S2 更低，S3 同 S1 音区但加宽脉冲。按键从头播放。
+   6           * S4 与红外接收共用 P3.2，本程序不使用该按键。
+   7           */
+   8          #include <REG52.H>
+   9          
+  10          sbit KEY1 = P3^5;           /* S1 */
+  11          sbit KEY2 = P3^4;           /* S2 */
+  12          sbit KEY3 = P3^3;           /* S3 */
+  13          sbit BUZZER = P3^6;         /* JP2 FM-EN */
+  14          
+  15          #define FOSC 11059200UL
+  16          #define TIMER_HZ (FOSC / 12UL)
+  17          /* 频率单位为 0.01 Hz。每个完整周期溢出一次，四舍五入到最近的计数值。 */
+  18          #define RELOAD(hz100) (65536UL - (TIMER_HZ * 100UL + (hz100)/2UL) / (hz100))
+  19          enum Pitch { REST, Ab4, Bb4, C5, Eb5, E5, F5, Gb5, G5, Ab5, Bb5, B5, C6, Db6, Eb6, PITCH_COUNT };
+  20          /* S1、S3 比原调低 5 个半音，S2 比原调低一个八度。
+  21           * T2 负责音高，T1 控制每周期低电平的长度。 */
+  22          static unsigned int code pitch_reload[2][PITCH_COUNT] = {
+  23              {0, RELOAD(31113UL), RELOAD(34923UL), RELOAD(39200UL), RELOAD(46616UL),
+  24                  RELOAD(49388UL), RELOAD(52325UL), RELOAD(55437UL), RELOAD(58733UL),
+  25                  RELOAD(62225UL), RELOAD(69846UL), RELOAD(73999UL), RELOAD(78399UL),
+  26                  RELOAD(83061UL), RELOAD(93233UL)},
+  27              {0, RELOAD(20765UL), RELOAD(23308UL), RELOAD(26163UL), RELOAD(31113UL),
+  28                  RELOAD(32963UL), RELOAD(34923UL), RELOAD(36999UL), RELOAD(39200UL),
+  29                  RELOAD(41530UL), RELOAD(46616UL), RELOAD(49388UL), RELOAD(52325UL),
+  30                  RELOAD(55437UL), RELOAD(62225UL)}
+  31          };
+  32          /* 单位为机器周期，S3 使用双倍脉宽，低音区限制最大脉宽。 */
+  33          static unsigned char code peak_width[3][PITCH_COUNT] = {
+  34              {0, 112, 112, 109, 92, 87, 82, 77, 73, 69, 61, 58, 54, 51, 46},
+  35              {0, 192, 184, 164, 138, 130, 123, 116, 109, 103, 92, 87, 82, 77, 69},
+  36              {0, 224, 224, 218, 184, 174, 164, 154, 146, 138, 122, 116, 108, 102, 92}
+  37          };
+  38          static unsigned char voice;
+  39          static volatile unsigned char width_reload;
+  40          
+  41          /* 起音和时长均按 5 ms 计。乐谱保存在片内程序存储器中。 */
+  42          typedef struct {
+  43              unsigned int start;
+  44              unsigned char pitch;
+  45              unsigned int length;
+  46          } Note;
+  47          #include "score.h"
+  48          #define SONG_SIZE (sizeof(song) / sizeof(song[0]))
+  49          
+  50          /* T2 自动重装，每周期产生一个短脉冲。T1 方式 1 到时立即关断。
+  51           * 两个中断均为高优先级，T0 的节拍更新不会拉长通电脉冲。 */
+  52          void timer2_isr(void) interrupt 5
+  53          {
+  54   1          TF2 = 0;
+C51 COMPILER V9.60.7.0   MAIN                                                              12/26/2026 13:36:36 PAGE 2   
+
+  55   1          TH1 = 0xFF;
+  56   1          TL1 = width_reload;
+  57   1          TF1 = 0;
+  58   1          BUZZER = 0;
+  59   1          TR1 = 1;
+  60   1      }
+  61          
+  62          void timer1_isr(void) interrupt 3
+  63          {
+  64   1          BUZZER = 1;
+  65   1          TR1 = 0;
+  66   1      }
+  67          
+  68          static void silence(void)
+  69          {
+  70   1          ET2 = 0;
+  71   1          TR2 = 0;
+  72   1          TF2 = 0;
+  73   1          TR1 = 0;
+  74   1          TF1 = 0;
+  75   1          BUZZER = 1;
+  76   1      }
+  77          
+  78          /* 长音约 20 ms 渐强、30 ms 轻收、30 ms 渐弱。短装饰音自动截短包络。
+  79           * gain 取 1..8。仅更新一个字节，下一周期生效，不复位正在运行的 T2。 */
+  80          static void envelope(unsigned char peak, unsigned char age, unsigned int left)
+  81          {
+  82   1          unsigned char gain, width;
+  83   1          if (age < 4) gain = 2 + 2 * age;
+  84   1          else if (age < 7) gain = 8;
+  85   1          else if (age < 10) gain = 7;
+  86   1          else gain = 6;
+  87   1          if (left < gain) gain = (unsigned char)left;
+  88   1          width = (unsigned char)(((unsigned int)peak * gain + 4) >> 3);
+  89   1          /* 为启动及中断响应预留约 8 个机器周期，最窄仍保留有效脉冲。 */
+  90   1          if (width < 16) width = 16;
+  91   1          width_reload = (unsigned char)(0U - (width - 8U));
+  92   1      }
+  93          
+  94          static void start_note(unsigned char pitch)
+  95          {
+  96   1          unsigned int reload_value;
+  97   1          reload_value = pitch_reload[voice == 1 ? 1 : 0][pitch];
+  98   1          RCAP2H = (unsigned char)(reload_value >> 8);
+  99   1          RCAP2L = (unsigned char)reload_value;
+ 100   1          TH2 = 0xFF;
+ 101   1          TL2 = 0xE0;              /* 首个脉冲尽快起音，后续自动重装完整周期 */
+ 102   1          TF2 = 0;
+ 103   1          ET2 = 1;
+ 104   1          TR2 = 1;
+ 105   1      }
+ 106          
+ 107          /* T0 方式 2，每 192 个机器周期溢出一次，24 次恰好 5 ms。
+ 108           * 中断只产生时基，换音不重置 T0，长时间播放不会累加软件延时。 */
+ 109          static volatile unsigned char ticks;
+ 110          static unsigned char divider;
+ 111          void timer0_isr(void) interrupt 1
+ 112          {
+ 113   1          if (--divider == 0) {
+ 114   2              divider = 24;
+ 115   2              ++ticks;
+ 116   2          }
+C51 COMPILER V9.60.7.0   MAIN                                                              12/26/2026 13:36:36 PAGE 3   
+
+ 117   1      }
+ 118          
+ 119          static void init_board(void)
+ 120          {
+ 121   1          EA = 0;
+ 122   1          BUZZER = 1;              /* 先关闭 Q1，按键口置高以读取低电平按下 */
+ 123   1          KEY1 = 1;
+ 124   1          KEY2 = 1;
+ 125   1          KEY3 = 1;
+ 126   1          T2CON = 0x00;
+ 127   1          ET2 = 0;
+ 128   1          PT2 = 1;
+ 129   1          TR0 = 0;
+ 130   1          TR1 = 0;
+ 131   1          TF1 = 0;
+ 132   1          TMOD = 0x12;             /* T1 方式 1 单次关断，T0 方式 2 保持节拍 */
+ 133   1          PT1 = 1;
+ 134   1          ET1 = 1;
+ 135   1          TH0 = 256 - 192;
+ 136   1          TL0 = TH0;
+ 137   1          TF0 = 0;
+ 138   1          divider = 24;
+ 139   1          ticks = 0;
+ 140   1          ET0 = 1;
+ 141   1          EA = 1;
+ 142   1          TR0 = 1;
+ 143   1      }
+ 144          
+ 145          /* 每 5 ms 查询一次。稳定 4 拍后只触发一次，长按不重复重启。 */
+ 146          static unsigned char read_key(void)
+ 147          {
+ 148   1          static unsigned char last, stable;
+ 149   1          unsigned char k = 0;
+ 150   1          if (!KEY1) k = 1;
+ 151   1          else if (!KEY2) k = 2;
+ 152   1          else if (!KEY3) k = 3;
+ 153   1          if (k != last) {
+ 154   2              last = k;
+ 155   2              stable = 0;
+ 156   2          }
+ 157   1          if (stable < 4 && ++stable == 4) return k;
+ 158   1          return 0;
+ 159   1      }
+ 160          
+ 161          void main(void)
+ 162          {
+ 163   1          unsigned int position = 0;
+ 164   1          unsigned int index = 0;
+ 165   1          unsigned int remaining = 0;
+ 166   1          unsigned char consumed = 0;
+ 167   1      
+ 168   1          unsigned char k, pitch, age = 0, peak = 0;
+ 169   1          voice = 0;
+ 170   1          init_board();
+ 171   1          for (;;) {
+ 172   2              if (consumed == ticks) continue;
+ 173   2              ++consumed;   /* 与 ticks 同为 8 位，按相同的规则回绕 */
+ 174   2              k = read_key();
+ 175   2              if (k) {
+ 176   3                  silence();
+ 177   3                  voice = k - 1;
+ 178   3                  index = 0;
+C51 COMPILER V9.60.7.0   MAIN                                                              12/26/2026 13:36:36 PAGE 4   
+
+ 179   3                  remaining = 0;
+ 180   3                  position = song[0].start - 20;  /* 留 100 ms 静音，再从引子开始 */
+ 181   3                  continue;
+ 182   3              }
+ 183   2              if (++position == LOOP_TICKS) {
+ 184   3                  position = 0;
+ 185   3                  index = 0;
+ 186   3                  remaining = 0;
+ 187   3                  silence();
+ 188   3              }
+ 189   2              if (remaining) {
+ 190   3                  --remaining;
+ 191   3                  if (remaining) {
+ 192   4                      if (age < 10) ++age;  /* 长音保持延音阶段 */
+ 193   4                      envelope(peak, age, remaining);
+ 194   4                  } else silence();
+ 195   3              }
+ 196   2              if (index < SONG_SIZE && position == song[index].start) {
+ 197   3                  pitch = song[index].pitch;
+ 198   3                  remaining = song[index].length;
+ 199   3                  age = 0;
+ 200   3                  peak = peak_width[voice][pitch];
+ 201   3                  envelope(peak, age, remaining);
+ 202   3                  start_note(pitch);
+ 203   3                  ++index;
+ 204   3              }
+ 205   2          }
+ 206   1      }
+
+
+MODULE INFORMATION:   STATIC OVERLAYABLE
+   CODE SIZE        =    599    ----
+   CONSTANT SIZE    =   4455    ----
+   XDATA SIZE       =   ----    ----
+   PDATA SIZE       =   ----    ----
+   DATA SIZE        =      6      11
+   IDATA SIZE       =   ----    ----
+   BIT SIZE         =   ----    ----
+END OF MODULE INFORMATION.
+
+
+C51 COMPILATION COMPLETE.  0 WARNING(S),  0 ERROR(S)
